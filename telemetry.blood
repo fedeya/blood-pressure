@@ -1,0 +1,256 @@
+namespace pressure
+
+// Darwin LP64. Use one PROC_PIDTASKALLINFO for both identity and counters so
+// a recycled PID cannot contribute even one sample to the old patient's chart.
+@derive(Copy)
+@repr(C)
+pub struct Timebase { numer: u32 = 1, denom: u32 = 1 }
+
+@derive(Copy)
+@repr(C)
+priv struct KEvent {
+    ident: u64 = 0
+    filter: i16 = -5
+    flags: u16 = 0
+    notes: u32 = 0
+    data: i64 = 0
+    user: u64 = 0
+    ext: [u64; 2] = [0u64; 2]
+}
+
+pub extern service Darwin {
+    fn events() -> i32 = "kqueue"
+    fn watch(fd: i32, mut changes: KEvent, n: i32, mut event: KEvent, max: i32,
+        flags: u32, @ptr mut timeout: [i64]) -> i32 = "kevent64"
+    fn close(fd: i32) -> i32 = "close"
+    fn info(pid: i32, flavor: i32, arg: u64, mut buf: [u8]) -> i32 = "proc_pidinfo"
+    fn pids(@ptr mut buf: [i32], size: i32) -> i32 = "proc_listallpids"
+    fn name(pid: i32, mut buf: [u8]) -> i32 = "proc_name"
+    fn lookup(mut mib: [i32], @ptr mut buf: [u8], mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctl"
+    fn scalar(key: std.ffi.CStr, mut value: u64, mut len: u64, newp: u64, newlen: u64) -> i32 = "sysctlbyname"
+    fn timebase(mut tb: Timebase) -> i32 = "mach_timebase_info"
+    fn host() -> u32 = "mach_host_self"
+    fn cpu(host: u32, flavor: i32, @ptr mut ticks: [u32], mut count: u32) -> i32 = "host_statistics"
+    fn vm(host: u32, flavor: i32, @ptr mut fields: [u32], mut count: u32) -> i32 = "host_statistics64"
+    fn load(@ptr mut avg: [f64], n: i32) -> i32 = "getloadavg"
+    fn time(out: u64) -> i64 = "time"
+    fn local(mut secs: i64, @ptr mut tm: [i32]) -> u64 = "localtime_r"
+    fn pid() -> i32 = "getpid"
+}
+
+// Bind this before the second identity check. macOS may deny access to
+// NOTE_EXITSTATUS even when counters are readable. Polling still works.
+priv fn observe(pid: i32) -> i32 needs { Darwin } {
+    if pid == 0 { return -1 }
+    let fd = Darwin.events()
+    if fd < 0 { return -1 }
+    let request = KEvent { ident: pid.to_u64(), flags: 0x11, notes: 0x84000000 }
+    let event = KEvent {}
+    let timeout = [0i64; 2]
+    if Darwin.watch(fd, mut request, 1, mut event, 0, 0, mut timeout) == 0 { return fd }
+    let _ = Darwin.close(fd)
+    -1
+}
+
+priv fn exit_signal(status: i64) -> str {
+    let sig = status & 127
+    match sig {
+        0 | 127 => "",
+        1 => "SIGHUP", 2 => "SIGINT", 3 => "SIGQUIT", 6 => "SIGABRT",
+        9 => "SIGKILL", 11 => "SIGSEGV", 13 => "SIGPIPE", 15 => "SIGTERM",
+        _ => if sig <= 31 { "signal $sig" } else { "" }
+    }
+}
+
+priv fn exit_event(fd: i32, pid: i32) -> Option<str> needs { Darwin } {
+    if fd < 0 { return .None }
+    let empty = KEvent {}
+    let event = KEvent {}
+    let timeout = [0i64; 2]
+    if Darwin.watch(fd, mut empty, 0, mut event, 1, 0, mut timeout) == 1 &&
+        event.ident == pid.to_u64() && event.filter == -5 && event.flags & 0x4000 == 0 &&
+        event.notes & 0x80000000 != 0 {
+        return .Some(if event.notes & 0x04000000 != 0 { exit_signal(event.data) } else { "" })
+    }
+    .None
+}
+
+test "normal exit codes and stopped statuses are never labeled as signals" {
+    assert exit_signal(15) == "SIGTERM" && exit_signal(137) == "SIGKILL"
+    assert exit_signal(2 << 8) == "" && exit_signal(127) == ""
+}
+
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+priv fn wall_clock() -> str needs { Darwin } {
+    let secs = Darwin.time(0)
+    let tm = [0i32; 16]
+    if Darwin.local(mut secs, mut tm) == 0 { return "--:--:--" }
+    "${two(tm[2].to_u64())}:${two(tm[1].to_u64())}:${two(tm[0].to_u64())}"
+}
+
+priv fn le32(b: [u8], i: u64) -> u64 {
+    b[i].to_u64() | (b[i + 1].to_u64() << 8) | (b[i + 2].to_u64() << 16) | (b[i + 3].to_u64() << 24)
+}
+
+priv fn le64(b: [u8], i: u64) -> u64 { le32(b, i) | (le32(b, i + 4) << 32) }
+
+priv fn scalar(key: std.ffi.CStr) -> u64 needs { Darwin } {
+    let n = 8u64
+    let value = 0u64
+    if Darwin.scalar(key, mut value, mut n, 0, 0) == 0 { value } else { 0 }
+}
+
+@derive(Copy, Eq)
+pub enum Signal { Live, Gone, Unavailable }
+
+@derive(Copy)
+pub struct Task {
+    state: Signal = .Unavailable
+    birth: u64 = 0
+    ticks: u64 = 0
+    rss: u64 = 0
+    threads: u64 = 0
+}
+
+priv fn identity(old: u64, birth: u64, status: u64) -> Signal {
+    if status == 5 || (old != 0 && old != birth) { .Gone }
+    else if birth == 0 { .Unavailable } else { .Live }
+}
+
+priv fn task(pid: i32, old: u64) -> Task needs { Darwin } {
+    let buf = [0u8; 232]
+    if Darwin.info(pid, 2, 0, mut buf) == 232 && le32(buf, 12) == pid.to_u64() {
+        let birth = le64(buf, 120) * 1000000 + le64(buf, 128)
+        return Task { state: identity(old, birth, le32(buf, 4)), birth,
+            ticks: le64(buf, 152) + le64(buf, 160), rss: le64(buf, 144), threads: le32(buf, 220) }
+    }
+    // Failure alone is not an exit. KERN_PROC_PID can still distinguish a
+    // zombie, a vanished PID and an inaccessible task (see bpm.procs).
+    let mib = [1i32, 14, 1, pid]
+    let rec = [0u8; 648]
+    let size = 648u64
+    if Darwin.lookup(mut mib, mut rec, mut size, 0, 0) == 0 {
+        if size == 0 { return Task { state: .Gone } }
+        if size == 648 && le32(rec, 40) == pid.to_u64() {
+            let birth = le64(rec, 0) * 1000000 + le32(rec, 8)
+            if identity(old, birth, rec[36].to_u64()) == .Gone { return Task { state: .Gone } }
+        }
+    }
+    Task {}
+}
+
+priv fn pname(pid: i32) -> str needs { Darwin } {
+    let buf = [0u8; 256]
+    let n = Darwin.name(pid, mut buf)
+    if n <= 0 { return "" }
+    let len = for i in 0..256u64 {
+        if buf[i] == 0 { break i }
+        if buf[i] < 32 || buf[i] == 127 { buf[i] = 63 }
+    } else { 256u64 }
+    std.text.from_utf8_lossy(buf[0..len])
+}
+
+// Never select an arbitrary process when the name is ambiguous.
+priv fn by_name(name: str) -> i32 needs { Darwin } {
+    let ids = [0i32; 65536]
+    let count = Darwin.pids(mut ids, 262144)
+    if count <= 0 || count >= 65536 { return -2 }
+    let found = 0i32
+    for i in 0..count.to_u64() {
+        let pid = ids[i]
+        if pid > 0 && pname(pid) == name {
+            if found > 0 { return -1 }
+            found = pid
+        }
+    }
+    found
+}
+
+pub struct Sensor {
+    pid: i32
+    birth: u64 = 0
+    port: u32
+    page: u64
+    total: u64
+    tb: Timebase
+    last: u64 = 0
+    ticks: u64 = 0
+    cpu: [u32; 4] = [0u32; 4]
+    sample: Sample
+}
+
+pub fn Sensor.open(pid: i32) -> Sensor needs { Darwin } {
+    let tb = Timebase {}
+    let _ = Darwin.timebase(mut tb)
+    Sensor { pid, tb, port: Darwin.host(), total: scalar(c"hw.memsize"), page: scalar(c"hw.pagesize"),
+        sample: Sample { cores: scalar(c"hw.logicalcpu") } }
+}
+
+priv fn task_percent(ticks: u64, ns: u64, tb: Timebase) -> f64 {
+    100.0 * ticks.to_f64() * tb.numer.to_f64() / (ns.to_f64() * tb.denom.to_f64())
+}
+
+priv fn delta(a: u32, b: u32) -> u64 {
+    (a.to_u64() + 4294967296 - b.to_u64()) % 4294967296
+}
+
+pub fn Sensor.poll(mut s: Sensor, now: u64) -> Signal needs { Darwin } {
+    if s.total == 0 || s.page == 0 || s.sample.cores == 0 || s.tb.denom == 0 { return .Unavailable }
+    if s.pid > 0 {
+        let p = task(s.pid, s.birth)
+        if p.state != .Live { return p.state }
+        s.birth = p.birth
+        if s.last != 0 && now > s.last && p.ticks >= s.ticks {
+            s.sample.cpu = task_percent(p.ticks - s.ticks, now - s.last, s.tb)
+        }
+        s.ticks = p.ticks
+        s.sample.threads = p.threads
+        s.sample.rss = p.rss
+    } else {
+        let ticks = [0u32; 4]
+        let count = 4u32
+        let load = [0.0f64; 3]
+        if Darwin.cpu(s.port, 3, mut ticks, mut count) != 0 || Darwin.load(mut load, 3) < 1 { return .Unavailable }
+        s.sample.load = load[0]
+        let busy = delta(ticks[0], s.cpu[0]) + delta(ticks[1], s.cpu[1]) + delta(ticks[3], s.cpu[3])
+        let total = busy + delta(ticks[2], s.cpu[2])
+        if s.last != 0 && total > 0 { s.sample.cpu = 100.0 * busy.to_f64() / total.to_f64() }
+        s.cpu = ticks
+    }
+    s.last = now
+    let vm = [0u32; 128]
+    let count = 128u32
+    if Darwin.vm(s.port, 4, mut vm, mut count) != 0 || count < 36 { return .Unavailable }
+    // Internal + wired + compressed physical pages, discounting purgeable memory.
+    let used = vm[35].to_u64() + vm[3].to_u64() + vm[32].to_u64()
+    let pages = used - std.num.min(used, vm[22].to_u64())
+    s.sample.ram = 100.0 * unit(pages.to_f64() * s.page.to_f64() / s.total.to_f64())
+    .Live
+}
+
+test "task accounting retains parallel CPU time and handles tick rollover" {
+    assert task_percent(48000000, 1000000000, Timebase { numer: 125, denom: 3 }) == 200.0
+    assert delta(4, 4294967294) == 6
+    assert identity(123, 124, 2) == .Gone && identity(123, 123, 5) == .Gone
+    assert identity(0, 0, 2) == .Unavailable
+}
+
+test "CPU, memory, activity and headroom drive distinct vital signs" {
+    let a = map_vitals(Sample {}, false)
+    let b = map_vitals(Sample { cpu: 96.0, ram: 96.0, load: 8.0, cores: 8 }, false)
+    assert a.bpm == 60.0 && b.bpm > 177.0 && b.resp > a.resp
+    assert a.sys < b.sys && a.dia < b.dia && a.oxygen > b.oxygen
+    assert map_vitals(Sample { cpu: 100.0 }, true).bpm < 177.0
+    assert map_vitals(Sample { cpu: 200.0 }, true).bpm == 196.0
+}
+
+test "Darwin returns the current task and host counters" {
+    provide { Darwin } {
+        let p = Sensor.open(Darwin.pid())
+        assert p.poll(1) == .Live && p.birth != 0 && p.sample.threads > 0 && p.sample.rss > 0
+        assert pname(p.pid).len() > 0 && wall_clock().len() == 8
+        let host = Sensor.open(0)
+        assert host.poll(1) == .Live && host.sample.ram > 0.0
+    }
+}

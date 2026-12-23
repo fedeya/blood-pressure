@@ -1,0 +1,117 @@
+namespace pressure
+
+// Hand-cut numerals in half cells. Separate small glyphs keep the counters
+// open at three rows rather than downsampling the large face.
+priv const LARGE: [[u8; 12]; 10] = [
+    [62, 127, 99, 99, 99, 99, 99, 99, 99, 99, 127, 62],
+    [12, 28, 60, 108, 12, 12, 12, 12, 12, 12, 12, 12],
+    [62, 127, 99, 3, 3, 7, 30, 56, 112, 96, 127, 127],
+    [62, 127, 99, 3, 7, 30, 31, 3, 3, 99, 127, 62],
+    [6, 14, 30, 54, 102, 102, 102, 127, 127, 6, 6, 6],
+    [127, 127, 96, 96, 126, 127, 3, 3, 3, 99, 127, 62],
+    [30, 62, 112, 96, 126, 127, 99, 99, 99, 99, 127, 62],
+    [127, 127, 3, 7, 6, 14, 12, 28, 24, 56, 48, 48],
+    [62, 127, 99, 99, 119, 62, 119, 99, 99, 99, 127, 62],
+    [62, 127, 99, 99, 99, 99, 127, 63, 3, 7, 62, 60]
+]
+priv const SMALL: [[u8; 6]; 10] = [
+    [7,5,5,5,7,0], [2,6,2,2,7,0], [7,1,7,4,7,0], [7,1,7,1,7,0], [5,5,7,1,1,0],
+    [7,4,7,1,7,0], [7,4,7,5,7,0], [7,1,2,2,2,0], [7,5,7,5,7,0], [7,5,7,1,7,0]
+]
+
+// 9 by 16 for a wide monitor. Two-pixel stems and rounded shoulders, with
+// enough space between the bowls of an 8 to read at recording resolution.
+priv const DISPLAY: [[u16; 16]; 10] = [
+    [124,254,455,387,387,387,387,387,387,387,387,387,387,455,254,124],
+    [12,28,60,124,236,204,12,12,12,12,12,12,12,12,12,12],
+    [124,254,455,387,3,3,7,14,28,56,112,224,448,384,511,511],
+    [124,254,455,387,3,7,14,60,62,7,3,3,387,455,254,124],
+    [6,14,30,62,54,102,102,198,198,390,511,511,6,6,6,6],
+    [511,511,384,384,384,384,508,510,391,3,3,3,387,455,254,124],
+    [60,126,224,192,384,384,444,510,455,387,387,387,387,455,254,124],
+    [511,511,3,7,6,14,12,28,24,56,48,112,96,96,192,192],
+    [124,254,455,387,387,455,238,124,254,455,387,387,387,455,254,124],
+    [124,254,455,387,387,387,387,455,255,123,3,3,6,14,252,120]
+]
+
+priv fn display_bpm(mut g: terminal.Grid, x: u64, y: u64, s: str, color: u32) {
+    let pen = ink(color)
+    for i in 0..s.len() {
+        let digit = (s.byte(i) - 48).to_u64()
+        for row in 0..8u64 {
+            let a = DISPLAY[digit][row * 2]
+            let b = DISPLAY[digit][row * 2 + 1]
+            for col in 0..9u64 {
+                let mask = 1u16 << (8 - col).to_u16()
+                let ch = half_cell(a & mask != 0, b & mask != 0)
+                terminal.put_char(mut g, x + i * 10 + col, y + row, ch, pen)
+            }
+        }
+    }
+}
+
+priv fn half_cell(top: bool, bottom: bool) -> std.text.Char {
+    std.text.Char(if top { if bottom { 0x2588u32 } else { 0x2580 } } else if bottom { 0x2584 } else { 32 })
+}
+
+priv fn figures(mut g: terminal.Grid, x: u64, y: u64, s: str, color: u32, big: bool) {
+    let w = if big { 7u64 } else { 3u64 }
+    let rows = if big { 6u64 } else { 3u64 }
+    let pen = ink(color)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 48 || c > 57 { continue }
+        let digit = (c - 48).to_u64()
+        for row in 0..rows {
+            let a = if big { LARGE[digit][row * 2] } else { SMALL[digit][row * 2] }
+            let b = if big { LARGE[digit][row * 2 + 1] } else { SMALL[digit][row * 2 + 1] }
+            for col in 0..w {
+                let bit = 1u8 << (w - col - 1).to_u8()
+                let ch = half_cell(a & bit != 0, b & bit != 0)
+                terminal.put_char(mut g, x + i * (w + 1) + col, y + row, ch, pen)
+            }
+        }
+    }
+}
+
+priv fn label(mut g: terminal.Grid, x: u64, y: u64, s: str, color: u32) {
+    let _ = terminal.put_str(mut g, x, y, s, ink(color))
+}
+
+priv fn strong(mut g: terminal.Grid, x: u64, y: u64, s: str, fg: u32, bg: u32) {
+    let _ = terminal.put_str(mut g, x, y, s, terminal.style_full(terminal.hex_color(fg), terminal.hex_color(bg), terminal.ATTR_BOLD))
+}
+
+priv fn rule(mut g: terminal.Grid, y: u64) {
+    let pen = ink(0x1a2c2f)
+    for i in 2..g.cols - 2 { terminal.put_char(mut g, i, y, std.text.Char(0x2500), pen) }
+}
+
+// The seven scanlines pack into four terminal rows.
+priv fn death_title(mut g: terminal.Grid, y: u64) {
+    let letters = [
+        [30u8,17,17,30,16,16,16,0], // P
+        [14,17,17,31,17,17,17,0],   // A
+        [31,4,4,4,4,4,4,0],        // T
+        [31,4,4,4,4,4,31,0],       // I
+        [31,16,16,30,16,16,31,0],  // E
+        [17,25,25,21,19,19,17,0],  // N
+        [0,0,0,0,0,0,0,0],
+        [30,17,17,17,17,17,30,0],  // D
+        [14,17,16,16,16,17,14,0],  // C
+        [15,16,16,14,1,1,30,0]     // S
+    ]
+    let title = [0u64,1,2,3,4,5,2,6,7,4,8,4,1,9,4,7]
+    let left = (g.cols - 95) / 2
+    let pen = ink(RED)
+    for i in 0..title.len {
+        let glyph = letters[title[i]]
+        for row in 0..4u64 {
+            for col in 0..5u64 {
+                let bit = 1u8 << (4-col).to_u8()
+                let ch = half_cell(glyph[row*2] & bit != 0, glyph[row*2+1] & bit != 0)
+                terminal.put_char(mut g, left + i*6 + col, y + row, ch, pen)
+            }
+        }
+    }
+}

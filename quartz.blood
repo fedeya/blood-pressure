@@ -1,0 +1,128 @@
+namespace pressure
+
+// No window or event loop. Core Graphics rasterizes into a private RGBA bitmap
+// and Core Text supplies scalable glyphs for the terminal's graphics protocol.
+pub extern service Quartz {
+    fn string(alloc: u64, name: std.ffi.CStr, encoding: u32) -> u64 = "CFStringCreateWithCString"
+    fn release(obj: u64) = "CFRelease"
+    fn font(name: u64, size: f64, mat: u64) -> u64 = "CTFontCreateWithName"
+    fn lookup(font: u64, @ptr chars: [u16], @ptr mut glyphs: [u16], count: u64) -> u8 = "CTFontGetGlyphsForCharacters"
+    fn advances(font: u64, direction: u32, @ptr glyphs: [u16], @ptr mut sizes: [f64], count: u64) -> f64 = "CTFontGetAdvancesForGlyphs"
+    fn draw(font: u64, @ptr glyphs: [u16], @ptr positions: [f64], count: u64, ctx: u64) = "CTFontDrawGlyphs"
+    fn space() -> u64 = "CGColorSpaceCreateDeviceRGB"
+    fn free_space(space: u64) = "CGColorSpaceRelease"
+    fn context(data: u64, w: u64, h: u64, depth: u64, stride: u64, space: u64, flags: u32) -> u64 = "CGBitmapContextCreate"
+    fn pixels(ctx: u64) -> u64 = "CGBitmapContextGetData"
+    fn close(ctx: u64) = "CGContextRelease"
+    fn save(ctx: u64) = "CGContextSaveGState"
+    fn restore(ctx: u64) = "CGContextRestoreGState"
+    fn scale(ctx: u64, x: f64, y: f64) = "CGContextScaleCTM"
+    fn translate(ctx: u64, x: f64, y: f64) = "CGContextTranslateCTM"
+    fn color(ctx: u64, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBFillColor"
+    fn pen(ctx: u64, r: f64, g: f64, b: f64, a: f64) = "CGContextSetRGBStrokeColor"
+    fn alpha(ctx: u64, a: f64) = "CGContextSetAlpha"
+    fn width(ctx: u64, w: f64) = "CGContextSetLineWidth"
+    fn cap(ctx: u64, n: i32) = "CGContextSetLineCap"
+    fn join(ctx: u64, n: i32) = "CGContextSetLineJoin"
+    fn at(ctx: u64, x: f64, y: f64) = "CGContextMoveToPoint"
+    fn line(ctx: u64, x: f64, y: f64) = "CGContextAddLineToPoint"
+    fn curve(ctx: u64, a: f64, b: f64, c: f64, d: f64, x: f64, y: f64) = "CGContextAddCurveToPoint"
+    fn lines(ctx: u64, @ptr xy: [f64], n: u64) = "CGContextAddLines"
+    fn stroke(ctx: u64) = "CGContextStrokePath"
+    fn fill(ctx: u64) = "CGContextFillPath"
+}
+
+pub linear struct Canvas {
+    ctx: u64 = 0
+    pixels: u64 = 0
+    w: u64 = 0
+    h: u64 = 0
+    mono: u64 = 0
+    bold: u64 = 0
+    digits: u64 = 0
+    title: u64 = 0
+}
+
+priv fn face(name: std.ffi.CStr) -> u64 needs { Quartz } {
+    let s = Quartz.string(0, name, 0x08000100)
+    let f = Quartz.font(s, 100.0, 0)
+    Quartz.release(s)
+    f
+}
+
+pub fn Canvas.close(move c: Canvas) needs { Quartz } {
+    let Canvas { ctx, mono, bold, digits, title, .. } = move c
+    if ctx != 0 { Quartz.close(ctx) }
+    for f in [mono, bold, digits, title] { if f != 0 { Quartz.release(f) } }
+}
+
+pub fn Canvas.open(w: u64, h: u64) -> Canvas needs { Quartz } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { return Canvas {} }
+    let space = Quartz.space()
+    let ctx = Quartz.context(0, w, h, 8, w * 4, space, 1)
+    Quartz.free_space(space)
+    if ctx == 0 { return Canvas {} }
+    Quartz.cap(ctx, 1)
+    Quartz.join(ctx, 1)
+    Quartz.scale(ctx, w.to_f64() / 1440.0, h.to_f64() / 840.0)
+    Canvas { ctx, pixels: Quartz.pixels(ctx), w, h, mono: face(c"Menlo"),
+        bold: face(c"Menlo-Bold"), digits: face(c"DINAlternate-Bold"), title: face(c"HelveticaNeue-Bold") }
+}
+
+priv fn component(rgb: u32, shift: u32) -> f64 { ((rgb >> shift) & 255).to_f64() / 255.0 }
+
+priv fn fill_color(c: Canvas, rgb: u32, alpha: f64) needs { Quartz } {
+    Quartz.color(c.ctx, component(rgb, 16), component(rgb, 8), component(rgb, 0), alpha)
+}
+
+priv fn stroke_color(c: Canvas, rgb: u32, width: f64, alpha: f64) needs { Quartz } {
+    Quartz.width(c.ctx, width)
+    Quartz.pen(c.ctx, component(rgb, 16), component(rgb, 8), component(rgb, 0), alpha)
+}
+
+priv fn rect(c: Canvas, x: f64, y: f64, w: f64, h: f64, rgb: u32, alpha: f64) needs { Quartz } {
+    fill_color(c, rgb, alpha)
+    let points = [x, 840.0-y, x+w, 840.0-y, x+w, 840.0-y-h, x, 840.0-y-h]
+    Quartz.lines(c.ctx, points, 4)
+    Quartz.fill(c.ctx)
+}
+
+priv fn dot(c: Canvas, x: f64, y: f64, size: f64, rgb: u32, alpha: f64) needs { Quartz } {
+    stroke_color(c, rgb, size, alpha)
+    Quartz.at(c.ctx, x, 840.0-y)
+    Quartz.line(c.ctx, x+0.01, 840.0-y)
+    Quartz.stroke(c.ctx)
+}
+
+@derive(Copy, Eq)
+pub enum Align { Left, Middle, Right }
+
+// Font handles are cached at 100 pt. Position digits by their actual advances
+// so switching from two to three digits doesn't shift the center of the pulse.
+priv fn text_at(c: Canvas, font: u64, size: f64, x: f64, y: f64, align: Align, s: str, color: u32) needs { Quartz } {
+    if s.is_empty() { return }
+    let chars = [0u16; 96]
+    let gs = [0u16; 96]
+    let n = 0u64
+    for ch in s.chars() {
+        if n == 96 { break }
+        chars[n] = if ch < 65536 { ch.to_u16() } else { 63 }
+        n += 1
+    }
+    let _ = Quartz.lookup(font, chars, mut gs, n)
+    let xy = [0.0f64; 192]
+    let width = Quartz.advances(font, 1, gs, mut xy, n)
+    let cursor = match align { .Left => 0.0, .Middle => -width*0.5, .Right => -width }
+    for i in 0..n {
+        let advance = xy[2*i]
+        xy[2*i] = cursor
+        xy[2*i+1] = 0.0
+        cursor += advance
+    }
+    Quartz.save(c.ctx)
+    fill_color(c, color, 1.0)
+    Quartz.translate(c.ctx, x, 840.0-y)
+    Quartz.scale(c.ctx, size/100.0, size/100.0)
+    Quartz.draw(font, gs, xy, n, c.ctx)
+    Quartz.restore(c.ctx)
+}

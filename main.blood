@@ -1,0 +1,214 @@
+namespace pressure
+
+priv const USAGE: str = "Usage: blood-pressure [--pid PID | --name NAME] [--mute]\n\nWith no target, monitor the whole Mac. Names must match exactly and uniquely.\nM toggles sound, Q exits.\n"
+
+priv struct Options { pid: i32 = 0, name: str = "", mute: bool = false }
+
+priv fn parse(a: Vec<str>) -> Option<Options> {
+    let o = Options {}
+    let i = 0u64
+    while i < a.len() {
+        let arg = a[i].clone()
+        i += 1
+        if arg == "--mute" { o.mute = true; continue }
+        if o.pid > 0 || !o.name.is_empty() { return .None }
+        if i == a.len() { return .None }
+        if arg == "--pid" {
+            let n = std.num.parse_u64(a[i]) ?? 0
+            if n == 0 || n > 2147483647 { return .None }
+            o.pid = n.to_i32()
+        } else if arg == "--name" && !a[i].is_empty() {
+            o.name = a[i].clone()
+        } else { return .None }
+        i += 1
+    }
+    .Some(o)
+}
+
+
+priv fn monitor(mut host: terminal.Host, mut p: Patient, mut sensor: Sensor, events: i32, graphics: bool)
+    needs { Darwin, Queue, Quartz, Transport, std.Unsafe, terminal.HostSys, std.os.Libc, std.os.ExitCleanup }
+{
+    let speaker = if p.muted { Speaker.off() } else { Speaker.open() }
+    p.silent = speaker.queue == 0 && !p.muted
+    let source: Source = if p.pid > 0 { .Process } else { .System }
+    let h = Heart.new(sensor.sample, source)
+    let grid = terminal.new_grid(1, 1)
+    let display = Display {}
+    let encoder = terminal.new_encoder(true)
+    let output = std.bytes.Bytes.with_capacity(32768)
+    let input = std.bytes.Bytes.new()
+    let keys = terminal.input_stream()
+    let buf = [0u8; 4096]
+    let start = host.now()
+    let due = start
+    let poll = start + 125000000
+    let clock_due = start
+    let resized = true
+    let done = false
+    while !done {
+        let now = host.now()
+        if now >= due || resized {
+            output.clear()
+            if graphics { terminal.write_private_mode(mut output, 2026, true) }
+            if resized {
+                let ws = host.size()
+                terminal.resize(mut grid, std.num.min(1024u64, ws.ws_col.to_u64()), std.num.min(300u64, ws.ws_row.to_u64()))
+                terminal.redraw(mut grid, mut encoder)
+                if graphics {
+                    if display.canvas.ctx != 0 { remove_images(mut output) }
+                    output.push_str("\x1b[2J\x1b[H")
+                    display.reset(ws)
+                }
+                resized = false
+            }
+            if events >= 0 && !h.flat() && p.signal.is_empty() {
+                if exit_event(events, p.pid) is .Some(signal) {
+                    p.signal = signal
+                    if h.stop == 0 { p.lost = false; p.death = wall_clock(); h.stop = h.tick + CODA }
+                }
+            }
+            if now >= poll && h.stop == 0 {
+                match sensor.poll(now) {
+                    .Live => { p.lost = false; h.sample = sensor.sample }
+                    .Unavailable => p.lost = true
+                    .Gone => { p.lost = false; p.death = wall_clock(); h.stop = h.tick + CODA }
+                }
+                poll = now + (if p.pid == 0 { 350000000 } else { 125000000 })
+            }
+            let elapsed = now - start
+            let target = REST + elapsed / 1000000000 * HZ + elapsed % 1000000000 * HZ / 1000000000
+            // Don't replay hours of wall time after sleep.
+            if target > h.tick + HISTORY && h.stop == 0 {
+                let skip = target - h.tick - HISTORY
+                h.tick += skip
+                h.prev_r += skip
+                h.next_r += skip
+            }
+            if h.flat() && target > h.tick + HISTORY && h.tick >= h.stop + HISTORY { h.tick = target }
+            while h.tick < target { h.advance() }
+            if now >= clock_due {
+                p.clock = wall_clock()
+                clock_due = now + 250000000
+            }
+            speaker.set(control(h, p.muted))
+            if display.canvas.ctx != 0 {
+                render_scope(display.canvas, h, p)
+                if !display.present(mut output) {
+                    remove_images(mut output)
+                    Canvas.close(move display.canvas)
+                    display.canvas = Canvas {}
+                    terminal.redraw(mut grid, mut encoder)
+                }
+            }
+            if display.canvas.ctx == 0 {
+                paint(mut grid, h, p)
+                let _ = terminal.diff(mut grid, mut encoder, mut output)
+            }
+            if graphics { terminal.write_private_mode(mut output, 2026, false) }
+            if !output.is_empty() && !host.write(output.view_of()) { break }
+            let step = if h.declared() { 50000000u64 } else { 16666667u64 }
+            due += step
+            if due <= now { due = now + step }
+        }
+        let n = host.read(due, mut buf)
+        if n < 0 { break }
+        if n == 0 { continue }
+        if host.last_read_was_report() {
+            let _ = terminal.decode_host_report(mut keys, buf[0..n.to_u64()], host.now())
+            resized = true
+            continue
+        }
+        terminal.compact_input(mut keys, mut input)
+        input.push_bytes(buf[0..n.to_u64()])
+        loop {
+            let ev = terminal.decode(mut keys, input.view_of(), host.now())
+            if ev is .None { break }
+            if ev is .Resize { .. } { resized = true }
+            if ev is .Key { code, mods, kind, .. } && kind != terminal.KEY_RELEASE {
+                if ev.types('q') || ev.types('Q') || code == 3 || (mods & terminal.MOD_CTRL != 0 && code == 'c') {
+                    done = true
+                    break
+                }
+                if ev.types('m') || ev.types('M') {
+                    p.muted = !p.muted
+                    if !p.muted && speaker.queue == 0 {
+                        Speaker.close(move speaker)
+                        speaker = Speaker.open()
+                        p.silent = speaker.queue == 0
+                    }
+                    speaker.set(control(h, p.muted))
+                }
+            }
+        }
+    }
+    if display.canvas.ctx != 0 {
+        output.clear()
+        remove_images(mut output)
+        let _ = host.write(output.view_of())
+    }
+    Canvas.close(move display.canvas)
+    Speaker.close(move speaker)
+}
+
+priv fn run(args: Vec<str>) -> u8
+    needs { Darwin, Queue, Quartz, Transport, std.Unsafe, terminal.HostSys, std.os.Libc, std.os.ExitCleanup, std.sys.Stdio, std.sys.Env, std.sys.Clock }
+{
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        let _ = std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0
+    }
+    let .Some(o) = parse(args) else { std.sys.Stdio.eprintln(USAGE); return 2 }
+    let pid = o.pid
+    if !o.name.is_empty() {
+        pid = by_name(o.name)
+        if pid == -1 { std.sys.Stdio.eprintln("Multiple matches. Select one with --pid."); return 2 }
+        if pid == -2 { std.sys.Stdio.eprintln("Cannot read the process list."); return 1 }
+        if pid == 0 { std.sys.Stdio.eprintln("No visible process with that exact name."); return 1 }
+    }
+    let sensor = Sensor.open(pid)
+    let name = "This Mac"
+    let events = -1i32
+    defer { if events >= 0 { let _ = Darwin.close(events) } }
+    match sensor.poll(std.perf.now_ns()) {
+        .Live => ()
+        .Gone => { std.sys.Stdio.eprintln("PID $pid is not running."); return 1 }
+        .Unavailable => { std.sys.Stdio.eprintln("Cannot read telemetry. Check process permissions."); return 1 }
+    }
+    if pid > 0 {
+        name = pname(pid)
+        if !o.name.is_empty() && name != o.name {
+            std.sys.Stdio.eprintln("Process changed while attaching.")
+            return 1
+        }
+        if name.is_empty() { name = "Unknown" }
+    }
+    events = observe(pid)
+    std.sys.Clock.sleep(std.time.millis(110))
+    if sensor.poll(std.perf.now_ns()) != .Live {
+        std.sys.Stdio.eprintln("Patient unavailable during attachment.")
+        return 1
+    }
+    let glyphs = terminal.glyphs_for(std.sys.Env.var("BLOOD_TERM_GLYPHS"), std.sys.Env.var("TERM_PROGRAM"))
+    let p = Patient { name: move name, pid,
+        muted: o.mute, octants: glyphs is .Octant }
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    let active = host.is_tty()
+    if active { monitor(mut host, mut p, mut sensor, events, wants_graphics()) }
+    let status = terminal.Host.close(move host)
+    if !active { std.sys.Stdio.eprintln("Open Blood Pressure in an interactive terminal."); return 1 }
+    if status == 0 { 0 } else { 1 }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemStdio, std.sys.Clock.Live, std.os.Libc, std.os.ExitCleanup, terminal.HostSys, Darwin, Queue, Quartz, Transport, std.Unsafe } {
+        run(std.os.args())
+    }
+}
+
+test "targets are exclusive and invalid PIDs cannot fall back to system mode" {
+    assert parse(["--pid", "0"]).is_none()
+    assert parse(["--pid", "-1"]).is_none()
+    assert parse(["--pid", "42", "--name", "test"]).is_none()
+    assert parse(["--mute", "--pid", "123"]).is_some()
+}

@@ -1,0 +1,30 @@
+Package {
+    name: "pressure"
+    version: "0.1.0"
+    entry: "pressure.main"
+    deps: [
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "motion", source: .Blood }
+        Dep { name: "audio", source: .Blood, caps: [.Fs] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "proc_listallpids", "proc_pidinfo", "proc_name", "sysctl", "sysctlbyname",
+            "mach_timebase_info", "mach_host_self", "host_statistics", "host_statistics64",
+            "getloadavg", "time", "localtime_r", "getpid", "kqueue", "kevent64", "close",
+            "AudioQueueNewOutput", "AudioQueueAllocateBuffer", "AudioQueueEnqueueBuffer",
+            "AudioQueueStart", "AudioQueueDispose", "bp_fill", "calloc", "free",
+            "OSAtomicAdd32Barrier", "CFStringCreateWithCString", "CFRelease", "CTFontCreateWithName",
+            "CTFontGetGlyphsForCharacters", "CTFontGetAdvancesForGlyphs", "CTFontDrawGlyphs",
+            "CGColorSpaceCreateDeviceRGB", "CGColorSpaceRelease", "CGBitmapContextCreate",
+            "CGBitmapContextGetData", "CGContextRelease", "CGContextScaleCTM", "CGContextTranslateCTM",
+            "CGContextSetRGBFillColor", "CGContextSetRGBStrokeColor", "CGContextSetLineWidth",
+            "CGContextSetLineCap", "CGContextSetLineJoin", "CGContextMoveToPoint", "CGContextAddLineToPoint",
+            "CGContextAddCurveToPoint", "CGContextStrokePath", "CGContextFillPath",
+            "CGContextAddLines", "CGContextSaveGState", "CGContextRestoreGState", "CGContextSetAlpha",
+            "memcmp", "memcpy", "compress2"
+        ]
+        macos: Link { libs: ["z"], frameworks: ["AudioToolbox", "CoreGraphics", "CoreText", "CoreFoundation"] }
+    }
+    toolchain: "0.0.19"
+}

@@ -1,0 +1,222 @@
+namespace pressure
+
+priv const MINT: u32 = 0x49ff91
+priv const ICE: u32 = 0x49e4fc
+priv const ALARM: u32 = 0xff4358
+priv const WHITE: u32 = 0xe7f2f5
+priv const GRAY: u32 = 0x8ca4ac
+priv const INK: u32 = 0x04090c
+
+priv fn beat_glow(h: Heart) -> f64 {
+    if h.flat() { return 0.0 }
+    let t = (h.tick - h.prev_r).to_f64()
+    unit(1.0 - t / 48.0) * unit(1.0 - t / 48.0)
+}
+
+priv fn alarm_phase(h: Heart) -> bool {
+    let anchor = if h.flat() { h.stop } else { 0u64 }
+    (h.tick - anchor) % 220 < 120
+}
+
+priv fn accent(h: Heart) -> u32 {
+    if h.flat() || h.critical() { ALARM } else if h.status() == "STRESSED" { GOLD } else { MINT }
+}
+
+priv fn heart_mark(c: Canvas, x: f64, y: f64, r: f64, color: u32) needs { Quartz } {
+    let b = 840.0 - y
+    fill_color(c, color, 1.0)
+    Quartz.at(c.ctx, x, b-r)
+    Quartz.curve(c.ctx, x-2.0*r, b+r*0.36, x-r*0.70, b+r*1.58, x, b+r*0.58)
+    Quartz.curve(c.ctx, x+r*0.70, b+r*1.58, x+2.0*r, b+r*0.36, x, b-r)
+    Quartz.fill(c.ctx)
+}
+
+priv fn heading(c: Canvas, h: Heart, p: Patient) needs { Quartz } {
+    let color = accent(h)
+    let urgent = h.flat() || h.critical()
+    let lit = urgent && alarm_phase(h)
+    if urgent {
+        rect(c, 0.0, 0.0, 1440.0, 104.0, ALARM, if lit { 0.19 } else { 0.065 })
+    }
+    rect(c, 0.0, 102.0, 1440.0, 2.0, if urgent { ALARM } else { 0x203038 }, if urgent && !lit { 0.32 } else { 1.0 })
+    // Calibration mark and patient wristband.
+    let icon = [44.0f64,788.0, 58.0,788.0, 65.0,796.0, 73.0,766.0, 82.0,812.0, 92.0,782.0, 97.0,788.0, 110.0,788.0]
+    stroke_color(c, color, 4.5, 1.0)
+    Quartz.lines(c.ctx, icon, icon.len / 2)
+    Quartz.stroke(c.ctx)
+    let name = if p.name.len() > 23 { "${p.name[0..p.name.floor_char_boundary(21)]}.." } else { p.name.clone() }
+    let font = if name.len() > 16 { 34.0f64 } else { 45.0f64 }
+    text_at(c, c.bold, font, 138.0, 66.0, .Left, name, WHITE)
+    let meta = if p.pid > 0 { "PID ${p.pid}" } else { "${h.sample.cores} CORES" }
+    text_at(c, c.mono, 24.0, 165.0 + font * 0.603 * name.len().to_f64(), 62.0, .Left, meta, GRAY)
+    let state = if p.lost { "NO DATA" } else { h.status() }
+    if urgent {
+        rect(c, 928.0, 23.0, 229.0, 58.0, ALARM, if lit { 1.0 } else { 0.09 })
+        text_at(c, c.bold, 33.0, 1042.0, 64.0, .Middle, state, if lit { INK } else { ALARM })
+    } else {
+        let tint = if p.lost { ORANGE } else { color }
+        dot(c, 1125.0 - state.len().to_f64()*16.3, 52.0, 13.0, tint, 1.0)
+        text_at(c, c.bold, 27.0, 1150.0, 62.0, .Right, state, tint)
+    }
+    rect(c, 1192.0, 36.0, 2.0, 32.0, 0x35444b, 1.0)
+    text_at(c, c.mono, 29.0, 1394.0, 62.0, .Right, p.clock, WHITE)
+}
+
+priv fn baseline_grid(c: Canvas, color: u32) needs { Quartz } {
+    fill_color(c, color, 0.19)
+    for j in 0..12u64 {
+        let y = 636.0 - 27.0*j.to_f64()
+        for i in 0..36u64 {
+            let x = 48.0 + 27.0*i.to_f64()
+            let dot_path = [x,y, x+2.0,y, x+2.0,y+2.0, x,y+2.0]
+            Quartz.lines(c.ctx, dot_path, 4)
+            Quartz.fill(c.ctx)
+        }
+    }
+}
+
+priv fn glow_path(c: Canvas, points: [f64], n: u64, color: u32, strength: f64, size: f64) needs { Quartz } {
+    if n < 2 || n > points.len / 2 { return }
+    Quartz.cap(c.ctx, 0)
+    for pass in 0..3u64 {
+        let alpha = if pass == 0 { 0.045f64 } else if pass == 1 { 0.13f64 } else { 1.0f64 }
+        let w = if pass == 0 { 5.8f64 } else if pass == 1 { 2.6f64 } else { 1.0f64 }
+        stroke_color(c, color, size*w, strength*alpha)
+        Quartz.lines(c.ctx, points, n)
+        Quartz.stroke(c.ctx)
+    }
+    Quartz.cap(c.ctx, 1)
+}
+
+// A beam scans fixed x positions. Only the short segment at the writing edge
+// is white hot. Older voltage samples keep their coordinates across frames.
+priv fn beam(c: Canvas, h: Heart, resp: bool) needs { Quartz } {
+    let duration = if resp { 1056u64 } else { 816u64 }
+    let width = if resp { 548.0f64 } else { 960.0f64 }
+    let baseline = if resp { 672.0f64 } else { 411.0f64 }
+    let scale = if resp { 79.0f64 } else { 207.0f64 }
+    let head = h.tick % duration
+    let color = if resp { ICE } else if h.flat() || h.critical() { ALARM } else { MINT }
+    let radius = if resp { 3.5f64 } else { 4.5f64 }
+    let points = [0.0f64; 2200]
+    let n = 0u64
+    let level = 1.0f64
+    let tip = baseline
+    let erase = if h.flat() { unit((h.tick-h.stop).to_f64()/180.0) } else { 0.0 }
+    let tail = if h.flat() { duration } else { duration*94/100 }
+    let settled = h.flat() && h.tick >= h.stop+180
+    for age in 0..tail {
+        let offset = (head + duration - age) % duration
+        // Keep samples on a fixed lattice. The smooth respiratory band
+        // only needs one vertex per 12 ticks, a settled line just its ends.
+        let edge = age == 0 || age+1 == tail || offset == 0 || offset+1 == duration
+        if !edge && (settled || (resp && offset%12 != 0)) { continue }
+        let point = h.trace[(h.tick-age) % HISTORY]
+        let value = if resp { point.breath } else { point.ecg }
+        if !resp && !edge && !h.flat() && offset%3 != 0 && value > -0.04 && value < 0.32 {
+            let a = h.trace[(h.tick-age+HISTORY-1)%HISTORY].ecg
+            let b = h.trace[(h.tick-age+1)%HISTORY].ecg
+            if std.f64.abs(b-a) < 0.06 { continue }
+        }
+        let x = 48.0 + width*offset.to_f64()/(duration-1).to_f64()
+        let drain = if h.flat() { unit((1.0 - erase - age.to_f64()/duration.to_f64()) * 9.0) } else { 1.0 }
+        let y = baseline - value*scale*drain
+        if age == 0 { tip = y }
+        let old = if age > h.tick%32 { age - h.tick%32 } else { 0u64 }
+        let fade = if old < 105 || h.flat() { 1.0f64 } else if old < duration/2 { 0.81 } else if old < duration*3/4 { 0.63 } else { 0.46 }
+        if offset == duration-1 && age > 0 {
+            glow_path(c, points, n, color, level, radius)
+            n = 0
+        } else if fade != level && n > 0 {
+            glow_path(c, points, n, color, level, radius)
+            points[0] = points[(n-1)*2]
+            points[1] = points[(n-1)*2+1]
+            n = 1
+        }
+        level = fade
+        points[2*n] = x
+        points[2*n+1] = 840.0-y
+        n += 1
+    }
+    glow_path(c, points, n, color, level, radius)
+    let x = 48.0 + width*head.to_f64()/(duration-1).to_f64()
+    if h.flat() {
+        stroke_color(c, color, radius, 1.0)
+        Quartz.at(c.ctx, x-0.8, 840.0-baseline)
+        Quartz.line(c.ctx, x+1.0, 840.0-baseline)
+        Quartz.stroke(c.ctx)
+    }
+    let r = if resp { 0.65f64 } else { 1.0 + beat_glow(h)*0.42 }
+    dot(c, x, tip, r*46.0, color, 0.06)
+    dot(c, x, tip, r*28.0, color, 0.19)
+    dot(c, x, tip, r*16.0, color, 0.85)
+    dot(c, x, tip, r*9.0, 0xffffff, 1.0)
+}
+
+priv fn pulse(c: Canvas, h: Heart) needs { Quartz } {
+    let color = if h.flat() || h.critical() { ALARM } else { MINT }
+    let flash = beat_glow(h)
+    text_at(c, c.bold, 25.0, 48.0, 161.0, .Left, "ECG  II", color)
+    text_at(c, c.mono, 20.0, 1008.0, 160.0, .Right, "25 mm/s   10 mm/mV", GRAY)
+    baseline_grid(c, color)
+    beam(c, h, false)
+    let bpm = "${whole(h.vitals.bpm)}"
+    let center = 1236.0f64
+    if !h.flat() {
+        heart_mark(c, center-74.0, 171.0, 15.0+6.0*flash, color)
+    }
+    text_at(c, c.bold, 25.0, if h.flat() { center } else { center+20.0 }, 180.0, .Middle, "HR  bpm", color)
+    let size = if bpm.len() < 3 { 274.0f64 } else { 222.0f64 }
+    let base = if bpm.len() < 3 { 410.0f64 } else { 392.0f64 }
+    text_at(c, c.digits, size, center, base, .Middle, bpm, color)
+    if h.flat() { return }
+    let cpu = h.sample.cpu
+    let load = unit(cpu/(if h.process { 124.0 } else { 100.0 }))
+    let tint = accent(h)
+    for i in 0..32u64 {
+        rect(c, 1080.0 + i.to_f64()*9.9, 455.0, 7.2, 18.0, tint, if i.to_f64() < load*32.0 { 1.0 } else { 0.16 })
+    }
+    text_at(c, c.mono, 23.0, 1080.0, 511.0, .Left, "CPU", GRAY)
+    text_at(c, c.bold, 26.0, 1394.0, 511.0, .Right, "${decimal(cpu)}%", WHITE)
+}
+
+priv fn secondary(c: Canvas, h: Heart) needs { Quartz } {
+    let v = h.vitals
+    text_at(c, c.bold, 23.0, 48.0, 587.0, .Left, "RESP", ICE)
+    beam(c, h, true)
+    text_at(c, c.bold, 23.0, 702.0, 587.0, .Middle, "RR", ICE)
+    text_at(c, c.digits, 98.0, 702.0, 692.0, .Middle, "${whole(v.resp)}", ICE)
+    text_at(c, c.mono, 20.0, 702.0, 734.0, .Middle, "rpm", GRAY)
+    text_at(c, c.bold, 23.0, 910.0, 587.0, .Middle, "SpO2", ORANGE)
+    text_at(c, c.digits, 98.0, 910.0, 692.0, .Middle, "${whole(v.oxygen)}", ORANGE)
+    text_at(c, c.mono, 20.0, 910.0, 734.0, .Middle, "%", GRAY)
+    text_at(c, c.bold, 23.0, 1236.0, 587.0, .Middle, "NIBP", GOLD)
+    text_at(c, c.digits, 91.0, 1236.0, 692.0, .Middle, "${whole(v.sys)}/${whole(v.dia)}", GOLD)
+    text_at(c, c.mono, 20.0, 1236.0, 734.0, .Middle, "mmHg", GRAY)
+}
+
+priv fn last_record(c: Canvas, h: Heart, p: Patient) needs { Quartz } {
+    if !h.declared() { return }
+    let u = ramp((h.tick-h.stop).to_f64(), 480.0, 525.0)
+    Quartz.save(c.ctx)
+    Quartz.alpha(c.ctx, u)
+    text_at(c, c.title, 92.0, 720.0, 616.0 + 13.0*(1.0-u), .Middle, "PATIENT DECEASED", ALARM)
+    let sign = if p.signal.is_empty() { "" } else { "    /    ${p.signal}" }
+    text_at(c, c.bold, 27.0, 720.0, 684.0, .Middle, "PID ${p.pid}    /    TIME OF DEATH  ${p.death}$sign", WHITE)
+    Quartz.restore(c.ctx)
+}
+
+priv fn render_scope(c: Canvas, h: Heart, p: Patient) needs { Quartz } {
+    rect(c, 0.0, 0.0, 1440.0, 840.0, INK, 1.0)
+    heading(c, h, p)
+    pulse(c, h)
+    if h.flat() { last_record(c, h, p) } else { secondary(c, h) }
+    rect(c, 46.0, 769.0, 1348.0, 1.5, 0x23343a, 1.0)
+    text_at(c, c.bold, 21.0, 48.0, 813.0, .Left, "BLOOD PRESSURE", GRAY)
+    if !h.flat() {
+        let extra = if h.process { "RSS ${whole(h.sample.rss.to_f64()/1048576.0)} MiB    ${h.sample.threads} THR" } else { "LOAD ${decimal(h.sample.load)}" }
+        text_at(c, c.mono, 20.0, 720.0, 813.0, .Middle, if p.lost { "TELEMETRY UNAVAILABLE" } else { "RAM ${whole(h.sample.ram)}%    $extra" }, if p.lost { ORANGE } else { GRAY })
+    }
+    let audio = if p.silent { "NO AUDIO" } else if p.muted { "MUTED" } else { "SOUND ON" }
+    text_at(c, c.mono, 20.0, 1394.0, 813.0, .Right, "[M] $audio    [Q] QUIT", GRAY)
+}

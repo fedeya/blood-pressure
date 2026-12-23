@@ -1,0 +1,165 @@
+namespace pressure
+
+pub struct Patient {
+    name: str
+    pid: i32 = 0
+    clock: str = ""
+    death: str = ""
+    signal: str = ""
+    muted: bool = false
+    silent: bool = false
+    octants: bool = false
+    lost: bool = false
+}
+
+priv fn whole(value: f64) -> u64 { (value + 0.5).to_u64() }
+
+priv fn decimal(value: f64) -> str {
+    let tenths = whole(value * 10.0)
+    "${tenths / 10}.${tenths % 10}"
+}
+
+priv fn banner(mut g: terminal.Grid, h: Heart, p: Patient) {
+    let clock_x = g.cols - 10
+    label(mut g, clock_x, 0, p.clock, PAPER)
+    let id = if p.pid == 0 { "${h.sample.cores} CORES" } else { "PID ${p.pid}" }
+    let color = accent(h)
+    label(mut g, 2, 0, "▁▃▇▂", color)
+    let offset = 8u64
+    let pen = terminal.style_full(terminal.hex_color(DARK), terminal.hex_color(color), terminal.ATTR_BOLD)
+    let end = terminal.put_str_clipped(mut g, offset, 0, clock_x - offset - id.len() - 18, " ${p.name} ", pen)
+    label(mut g, end + 2, 0, id, PAPER)
+    warning(mut g, h, clock_x - 3)
+    rule(mut g, 1)
+}
+
+priv fn footer(mut g: terminal.Grid, h: Heart, p: Patient) {
+    let y = g.rows - 1
+    rule(mut g, y - 1)
+    let sound = if p.silent { "NO AUDIO" } else if p.muted { "MUTED" } else { "SOUND ON" }
+    label(mut g, 2, y, "M", PAPER)
+    label(mut g, 4, y, sound, MUTED)
+    label(mut g, 15, y, "Q", PAPER)
+    label(mut g, 17, y, "QUIT", MUTED)
+    if g.cols >= 86 { strong(mut g, (g.cols - 14) / 2, y, "BLOOD PRESSURE", MUTED, DARK) }
+    let info = if p.lost { "TELEMETRY UNAVAILABLE" }
+        else if h.declared() { "PATIENT DECEASED" }
+        else if h.flat() { "NO PULSE" }
+        else if h.process {
+            let noun = if h.sample.threads == 1 { "THREAD" } else { "THREADS" }
+            "${h.sample.threads} $noun   RSS ${whole(h.sample.rss.to_f64() / 1048576.0)} MiB"
+        }
+        else { "${h.sample.cores} CORES   LOAD ${decimal(h.sample.load)}" }
+    label(mut g, g.cols - 2 - info.len(), y, info, if p.lost { ORANGE } else { MUTED })
+}
+
+priv fn warning(mut g: terminal.Grid, h: Heart, right: u64) {
+    let danger = h.critical() || h.flat()
+    let bright = alarm_phase(h)
+    let status = h.status()
+    let tint = if danger { RED } else if status == "STRESSED" { ORANGE } else if status == "ACTIVE" { GOLD } else { GREEN }
+    let tag = " $status "
+    let bg = if danger { if bright { RED } else { 0x45161e } } else { DARK }
+    strong(mut g, right - tag.len(), 0, tag, if danger && bright { DARK } else { tint }, bg)
+}
+
+priv fn readings(mut g: terminal.Grid, h: Heart, x: u64, top: u64, bp: u64, resp: u64, w: u64) {
+    let v = h.vitals
+    let wide = w >= 29 && bp - top >= 13
+    let large = w >= 23 && bp - top >= 9
+    let color = if h.flat() || h.critical() { RED } else { GREEN }
+    let bpm = "${whole(v.bpm)}"
+    let stride = if wide { 10u64 } else if large { 8u64 } else { 4u64 }
+    let num_width = bpm.len() * stride - 1
+    let height = if wide { 8u64 } else if large { 6u64 } else { 3u64 }
+    let num_top = top + (bp - top - height) / 2
+    strong(mut g, x, top, "HR", color, DARK)
+    label(mut g, x + 4, top, "bpm", MUTED)
+    if !h.flat() && beat_glow(h) > 0.1 { label(mut g, x + w - 2, top, "♥", color) }
+    let origin = x + (w - num_width) / 2
+    if wide { display_bpm(mut g, origin, num_top, bpm, color) }
+    else { figures(mut g, origin, num_top, bpm, color, large) }
+    if h.flat() { return }
+    let cpu = "CPU  ${decimal(h.sample.cpu)}%"
+    let gap = if bp - top > height + 5 { 1u64 } else { 0u64 }
+    label(mut g, x + (w - cpu.len()) / 2, num_top + height + gap, cpu, MUTED)
+    let sys = "${whole(v.sys)}"
+    let dia = "${whole(v.dia)}"
+    strong(mut g, x, bp, "NIBP", GOLD, DARK)
+    label(mut g, x + 6, bp, "mmHg", MUTED)
+    let ram = "RAM ${whole(h.sample.ram)}%"
+    label(mut g, x + w - ram.len(), bp, ram, MUTED)
+    let len = 4 * (sys.len() + dia.len()) + 1
+    if len <= w {
+        let at = x + (w - len) / 2
+        figures(mut g, at, bp + 1, sys, GOLD, false)
+        label(mut g, at + sys.len() * 4, bp + 2, "╱", MUTED)
+        figures(mut g, at + sys.len() * 4 + 2, bp + 1, dia, GOLD, false)
+    } else { strong(mut g, x, bp + 2, "$sys / $dia", GOLD, DARK) }
+    let oxy = "${whole(v.oxygen)}"
+    let rr = "${whole(v.resp)}"
+    let ox = x + w - std.num.max(8u64, oxy.len() * 4 - 1)
+    strong(mut g, x, resp, "RR", CYAN, DARK)
+    label(mut g, x + 4, resp, "rpm", MUTED)
+    strong(mut g, ox, resp, "SpO2", ORANGE, DARK)
+    label(mut g, ox + 6, resp, "%", MUTED)
+    figures(mut g, x, resp + 1, rr, CYAN, false)
+    figures(mut g, ox, resp + 1, oxy, ORANGE, false)
+}
+
+priv fn verdict(mut g: terminal.Grid, p: Patient, x: u64, y: u64, width: u64) {
+    let left = x + (width - 30) / 2
+    strong(mut g, left, y, " PATIENT DECEASED ", DARK, RED)
+    label(mut g, left, y + 2, "Process:", MUTED)
+    let _ = terminal.put_str_clipped(mut g, left + 16, y + 2, width - 16 - (left - x), p.name, ink(PAPER))
+    label(mut g, left, y + 3, "PID:", MUTED)
+    label(mut g, left + 16, y + 3, "${p.pid}", PAPER)
+    label(mut g, left, y + 4, "Time of death:", MUTED)
+    label(mut g, left + 16, y + 4, p.death, PAPER)
+    if !p.signal.is_empty() {
+        label(mut g, left, y + 5, "Signal:", MUTED)
+        label(mut g, left + 16, y + 5, p.signal, PAPER)
+    }
+}
+
+priv fn paint(mut g: terminal.Grid, h: Heart, p: Patient) {
+    let area = terminal.clip_rect(g)
+    terminal.clear_rect(mut g, area, ink(DARK))
+    terminal.hide_cursor(mut g)
+    let cols = g.cols
+    let rows = g.rows
+    if cols < 64 || rows < 22 {
+        label(mut g, 0, 0, "BLOOD PRESSURE   Enlarge to 64 × 22   Q quit", GREEN)
+        return
+    }
+    banner(mut g, h, p)
+    footer(mut g, h, p)
+    let rail = std.num.clamp(cols / 4, if cols >= 76 { 25u64 } else { 20u64 }, 32u64)
+    let width = cols - rail - 8
+    let x = cols - rail - 2
+    let top = if rows >= 27 { 3u64 } else { 2u64 }
+    let resp = rows - 6 - (rows - 22) / 5
+    let bp = resp - 5 - (rows - 22) / 8
+    readings(mut g, h, x, top, bp, resp, rail)
+    strong(mut g, 2, top, "ECG  II", if h.critical() || h.flat() { RED } else { GREEN }, DARK)
+    if width >= 48 { label(mut g, 12, top, "25 mm/s   10 mm/mV", MUTED) }
+    let grid_end = if h.flat() { resp - 2 } else { rows - 2 }
+    for row in top + 2..grid_end {
+        if row == resp { continue }
+        if (row - top) % 2 == 0 {
+            for i in 0..(width + 3) / 4 { label(mut g, 2 + i * 4, row, "·", GRID) }
+        }
+    }
+    trace(mut g, h, 2, top + 1, width, resp - top - 2, false, p.octants)
+    if !h.flat() {
+        strong(mut g, 2, resp, "RESP", CYAN, DARK)
+        trace(mut g, h, 2, resp + 1, width, rows - resp - 3, true, p.octants)
+    } else if h.declared() {
+        if cols >= 100 && rows >= 28 {
+            death_title(mut g, resp - 1)
+            let signal = if p.signal.is_empty() { "" } else { "    /    ${p.signal}" }
+            let record = "PID ${p.pid}    /    TIME OF DEATH  ${p.death}$signal"
+            strong(mut g, (cols - record.len()) / 2, resp + 4, record, PAPER, DARK)
+        } else { verdict(mut g, p, 2, resp - 2, cols - 4) }
+    }
+}

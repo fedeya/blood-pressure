@@ -1,0 +1,49 @@
+namespace patient
+
+// The second worker joins only for a short sprint. Budgets are milliseconds
+// of arithmetic per 25 ms slice, with both workers on the same clock.
+priv fn budget(tenth: u64, sprint: bool) -> u64 {
+    if sprint { return if tenth >= 55 && tenth < 90 { 11 } else { 0 } }
+    if tenth < 18 { 1 }
+    else if tenth < 55 { 4 + (tenth - 18) / 2 }
+    else if tenth < 90 { 23 }
+    else if tenth < 110 { 9 }
+    else { 0 }
+}
+
+priv fn exercise(start: u64, sprint: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    let x = 0.372f64
+    let last = 0u64
+    while true {
+        let now = std.perf.now_ns()
+        let work = budget((now - start) / 100000000 % 160, sprint)
+        if work != last {
+            let label = if sprint { "Sprint" } else { "Exercise" }
+            std.sys.Stdio.eprintln("$label  ${work * 4}% of one core   •   pulse check ${(x * 1000.0).to_u64()}")
+            last = work
+        }
+        while std.perf.now_ns() - now < work * 1000000 {
+            for _ in 0..10000 { x = 3.99 * x * (1.0 - x) }
+        }
+        let elapsed = std.perf.now_ns() - now
+        if elapsed < 25000000 { std.sys.Clock.sleep(std.time.nanos(25000000 - elapsed)) }
+    }
+}
+
+pub fn main() {
+    provide { std.sys.Clock.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let pid = std.os.current_pid()
+        std.sys.Stdio.eprintln("Patient admitted. Run ./blood-pressure --pid $pid in another terminal.\nPress Ctrl+C here to pull the plug.")
+        let start = std.perf.now_ns()
+        let _ = all { exercise(start, false), exercise(start, true) }
+    }
+}
+
+test "sprint exceeds one core, then both workers rest" {
+    for t in 0..160u64 {
+        let total = budget(t, false) + budget(t, true)
+        assert total <= 34
+        assert (total > 25) == (t >= 55 && t < 90)
+        if t >= 110 { assert total == 0 }
+    }
+}

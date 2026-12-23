@@ -1,0 +1,15 @@
+.blood/
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj
+/pressure
+/blood-pressure
+/patient
+/workload/patient
+.DS_Store
+/Blood-Pressure*.mp4
+/Blood-Pressure*-source.zip

@@ -1,0 +1,174 @@
+namespace pressure
+
+// One atomic control word crosses from the display thread to the AudioQueue.
+// The low byte is a beat serial, followed by pitch and the alarm mode.
+// Oscillator and envelope state belong exclusively to the queue callback.
+@derive(Copy)
+pub struct Voice {
+    tone: audio.PolyBlepOsc = audio.PolyBlepOsc {}
+    alarm: audio.PolyBlepOsc = audio.PolyBlepOsc {}
+    serial: i32 = 0
+    age: u64 = 6000
+    mode: i32 = 0
+    alarm_age: u64 = 0
+    gain: f32 = 0.0
+}
+
+priv fn control(h: Heart, mute: bool) -> i32 {
+    let mode = if mute { 0i32 } else if h.flat() { 3 } else if h.critical() { 2 } else { 1 }
+    (mode << 20) + ((685 + h.vitals.bpm.to_i32() * 2) << 8) + (h.beats % 256).to_i32()
+}
+
+priv fn envelope(n: u64, len: u64) -> f32 {
+    if n >= len { return 0.0 }
+    std.num.min(1.0f32, n.to_f32() / 130.0) * std.num.min(1.0f32, (len - n).to_f32() / 700.0)
+}
+
+priv fn Voice.sample(mut v: Voice, word: i32) -> f32 {
+    let mode = word >> 20
+    let serial = word & 255
+    if mode == 0 || v.mode == 0 {
+        // Preloaded history, unmuting and attaching mid-cycle are not beats.
+        v.serial = serial
+        v.age = 6000
+    } else if v.serial != serial {
+        v.serial = serial
+        v.age = 0
+    }
+    if v.mode != mode { v.mode = mode; v.alarm_age = 0 }
+    let flat = mode == 3
+    let freq = if flat { 1050.0f32 } else { ((word >> 8) & 4095).to_f32() }
+    let target = if mode == 0 { 0.0f32 } else if flat { 0.026 } else { 0.048 * envelope(v.age, 4420) }
+    v.gain += (target - v.gain) * 0.027
+    if target == 0.0 && v.gain < 0.000001 { v.gain = 0.0 }
+    let out = v.tone.step(.Sine, freq, 0.5) * v.gain
+    if mode == 2 {
+        // A doublet in a lower register leaves the R marker audible.
+        let n = v.alarm_age % 36000
+        let high = n >= 8000
+        let offset = if high { n - 8000 } else { n }
+        out += 0.030 * envelope(offset, 5100) * v.alarm.step(.Sine, if high { 659.0 } else { 523.25 }, 0.5)
+        v.alarm_age += 1
+    }
+    v.age += 1
+    out
+}
+
+@repr(C) @derive(Copy)
+pub struct StreamFormat {
+    rate: f64 = 48000.0
+    format: u32 = 0x6c70636d
+    flags: u32 = 9
+    packet_bytes: u32 = 4
+    packet_frames: u32 = 1
+    frame_bytes: u32 = 4
+    channels: u32 = 1
+    bits: u32 = 32
+    reserved: u32 = 0
+}
+
+pub extern service Queue {
+    @c_symbol("bp_fill")
+    fn callback() -> std.ffi.CFn<fn(u64, u64, u64) -> ()>
+    fn create(mut format: StreamFormat, cb: std.ffi.CFn<fn(u64, u64, u64) -> ()>, ctx: u64,
+        runloop: u64, mode: u64, flags: u32, mut queue: u64) -> i32 = "AudioQueueNewOutput"
+    fn buffer(queue: u64, bytes: u32, mut buf: u64) -> i32 = "AudioQueueAllocateBuffer"
+    fn submit(queue: u64, buf: u64, count: u32, packets: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    fn start(queue: u64, time: u64) -> i32 = "AudioQueueStart"
+    fn dispose(queue: u64, immediate: u8) -> i32 = "AudioQueueDispose"
+    fn alloc(count: u64, size: u64) -> u64 = "calloc"
+    fn release(p: u64) = "free"
+    fn atomic(delta: i32, p: u64) -> i32 = "OSAtomicAdd32Barrier"
+}
+
+// AudioQueueBuffer's data pointer and byte count are at offsets 8 and 16
+// on LP64. Only buffers allocated below (240 mono f32 frames) enter here.
+priv fn fill(ctx: u64, queue: u64, buf: u64) -> bool needs { Queue, std.Unsafe } {
+    let data = std.ffi.Ptr.from_raw<u64>(buf + 8).read()
+    let dst = std.ffi.MutPtr.from_raw<f32>(data)
+    let state = std.ffi.MutPtr.from_raw<Voice>(ctx + 8)
+    let voice = state.read()
+    let word = Queue.atomic(0, ctx)
+    for i in 0..240u64 { dst.write_at(i, voice.sample(word)) }
+    state.write(voice)
+    std.ffi.MutPtr.from_raw<u32>(buf + 16).write(960)
+    Queue.submit(queue, buf, 0, 0) == 0
+}
+
+@c_fn("bp_fill")
+pub fn output_callback(ctx: u64, queue: u64, buf: u64) {
+    provide { Queue, std.Unsafe } {
+        // Count completed callbacks separately from the three priming buffers.
+        if fill(ctx, queue, buf) { let _ = Queue.atomic(1, ctx + 4) }
+    }
+}
+
+// The queue owns the callback's context until synchronous disposal. A linear
+// guard makes it impossible to copy a live queue or forget its close.
+priv linear struct Lease {}
+
+pub struct Speaker { priv lease: Lease, queue: u64 = 0, ctx: u64 = 0, word: i32 = 0 }
+
+pub fn Speaker.off() -> Speaker { Speaker { lease: Lease {} } }
+
+pub fn Speaker.close(move s: Speaker) needs { Queue } {
+    let Speaker { lease, queue, ctx, .. } = move s
+    let Lease {} = move lease
+    if queue != 0 && Queue.dispose(queue, 1) != 0 { return }
+    if ctx != 0 { Queue.release(ctx) }
+}
+
+pub fn Speaker.open() -> Speaker needs { Queue, std.Unsafe } {
+    let s = Speaker { lease: Lease {}, ctx: Queue.alloc(1, 8 + std.mem.size_of<Voice>()) }
+    if s.ctx == 0 { return s }
+    std.ffi.MutPtr.from_raw<Voice>(s.ctx + 8).write(Voice {})
+    let fmt = StreamFormat {}
+    if Queue.create(mut fmt, Queue.callback(), s.ctx, 0, 0, 0, mut s.queue) != 0 {
+        Speaker.close(move s)
+        return Speaker.off()
+    }
+    for _ in 0..3 {
+        let buf = 0u64
+        if Queue.buffer(s.queue, 960, mut buf) != 0 || !fill(s.ctx, s.queue, buf) {
+            Speaker.close(move s)
+            return Speaker.off()
+        }
+    }
+    if Queue.start(s.queue, 0) != 0 { Speaker.close(move s); return Speaker.off() }
+    s
+}
+
+pub fn Speaker.set(mut s: Speaker, word: i32) needs { Queue } {
+    if s.ctx != 0 && s.word != word {
+        let _ = Queue.atomic(word - s.word, s.ctx)
+        s.word = word
+    }
+}
+
+test "pulse envelope releases, flatline holds, mute decays" {
+    let voice = Voice {}
+    let beep = (1i32 << 20) + (880 << 8) + 1
+    for _ in 0..480 { assert voice.sample(beep - 1) == 0.0 }
+    let energy = 0.0f32
+    for _ in 0..4800 { let y = voice.sample(beep); energy += y * y }
+    assert energy > 2.0 && voice.gain < 0.0001
+    for _ in 0..48000 { let _ = voice.sample(3 << 20) }
+    assert voice.gain > 0.025 && voice.gain < 0.027
+    for _ in 0..600 { let _ = voice.sample(0) }
+    assert voice.gain < 0.0001
+    for _ in 0..480 { assert voice.sample(beep) == 0.0 }
+}
+
+test "native queue returns buffers to the Blood callback" {
+    provide { std.Unsafe, Queue, std.sys.Clock.Live } {
+        let speaker = Speaker.open()
+        assert speaker.queue != 0
+        for _ in 0..40 {
+            if Queue.atomic(0, speaker.ctx + 4) >= 3 { break }
+            std.sys.Clock.sleep(std.time.millis(25))
+        }
+        let count = Queue.atomic(0, speaker.ctx + 4)
+        Speaker.close(move speaker)
+        assert count >= 3
+    }
+}

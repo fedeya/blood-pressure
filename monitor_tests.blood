@@ -1,0 +1,106 @@
+namespace pressure
+
+priv fn screen_text(g: terminal.Grid) -> str {
+    let text = ""
+    for row in 0..g.rows {
+        for col in 0..g.cols { text.push(terminal.cell_text(g, col, row)) }
+        text.push("\n")
+    }
+    text
+}
+
+test "steady frames only emit changes and the resize path preserves the chart" {
+    let h = Heart.new(Sample {}, .Process)
+    let p = Patient { name: "opencode", pid: 1234, clock: "18:41:48" }
+    let grid = terminal.new_grid(132, 36)
+    let enc = terminal.new_encoder(true)
+    let bytes = std.bytes.Bytes.new()
+    paint(mut grid, h, p)
+    let first = terminal.diff(mut grid, mut enc, mut bytes)
+    assert first > 0
+    bytes.clear()
+    paint(mut grid, h, p)
+    assert terminal.diff(mut grid, mut enc, mut bytes) == 0
+    for _ in 0..4 { h.advance() }
+    paint(mut grid, h, p)
+    assert terminal.diff(mut grid, mut enc, mut bytes) < first / 2
+    for size in [(45u64, 10u64), (64, 22), (80, 24), (126, 40), (198, 62)] {
+        terminal.resize(mut grid, size.0, size.1)
+        p.octants = size.0 > 100
+        paint(mut grid, h, p)
+        assert terminal.verify_invariants(grid)
+        let text = screen_text(grid)
+        if size.0 < 64 { assert text.contains("Enlarge") }
+        else { assert text.contains("RESP") && text.contains("IDLE") && text.contains("PID 1234") }
+    }
+}
+
+test "arrest removes other readings and waits before printing the record" {
+    let h = Heart.new(Sample { cpu: 48.0 }, .Process)
+    let p = Patient { name: "patient", pid: 42, death: "11:35:09", signal: "SIGINT" }
+    let grid = terminal.new_grid(120, 36)
+    h.stop = h.tick + CODA
+    let beats = h.beats
+    while h.tick < h.stop + HZ { h.advance() }
+    assert h.beats == beats + 1 && h.flat()
+    paint(mut grid, h, p)
+    let text = screen_text(grid)
+    assert text.contains("ASYSTOLE") && !text.contains("DECEASED")
+    assert !text.contains("SpO2") && !text.contains("NIBP") && !text.contains("RESP")
+    assert text.contains("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
+    while !h.declared() { h.advance() }
+    paint(mut grid, h, p)
+    let record = screen_text(grid)
+    assert record.contains("PATIENT DECEASED") && record.contains("11:35:09") && record.contains("SIGINT")
+    p.signal = ""
+    paint(mut grid, h, p)
+    assert !screen_text(grid).contains("Signal:")
+}
+
+test "beep serial changes on the R sample and the tone switches at arrest" {
+    let h = Heart.new(Sample {}, .Process)
+    let count = 0u64
+    h.sample.cpu = 80.0
+    let end = h.tick + 15 * HZ
+    while h.tick < end {
+        if h.tick == end - CODA { h.stop = end }
+        let before = control(h, false)
+        h.advance()
+        if control(h, false) & 255 != before & 255 {
+            assert h.prev_r == h.tick
+            assert h.trace[h.tick % HISTORY].ecg > 0.88
+            count += 1
+        }
+    }
+    assert count > 20 && control(h, false) >> 20 == 3
+    assert control(h, true) >> 20 == 0
+}
+
+test "graphics frames send only dirty tiles and center on resize" {
+    provide { Quartz, Transport } {
+        let h = Heart.new(Sample {}, .Process)
+        let p = Patient { name: "patient", pid: 123, clock: "12:34:05" }
+        let d = Display {}
+        let out = std.bytes.Bytes.new()
+        d.reset(terminal.Winsize { ws_col: 120, ws_row: 35, ws_xpixel: 1920, ws_ypixel: 1190 })
+        assert d.canvas.ctx != 0 && d.left == 0 && d.top == 0
+        render_scope(d.canvas, h, p)
+        assert d.present(mut out)
+        let full = out.len()
+        let first = out.to_str() ?? ""
+        assert first.contains("i=16982000,p=1") && first.contains("i=16982069,p=1")
+        out.clear()
+        render_scope(d.canvas, h, p)
+        assert d.present(mut out) && out.is_empty()
+        for _ in 0..4 { h.advance() }
+        render_scope(d.canvas, h, p)
+        assert d.present(mut out) && out.len() > 0 && out.len() < full
+        d.reset(terminal.Winsize { ws_col: 192, ws_row: 25, ws_xpixel: 0, ws_ypixel: 0 })
+        assert d.left > 0 && d.top == 0
+        d.reset(terminal.Winsize { ws_col: 80, ws_row: 55, ws_xpixel: 0, ws_ypixel: 0 })
+        assert d.top > 0 && d.left == 0
+        d.reset(terminal.Winsize { ws_col: 52, ws_row: 16, ws_xpixel: 0, ws_ypixel: 0 })
+        assert d.canvas.ctx == 0 && !d.present(mut out)
+        Canvas.close(move d.canvas)
+    }
+}

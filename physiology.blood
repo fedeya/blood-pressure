@@ -1,0 +1,179 @@
+namespace pressure
+
+// Time is counted in 1/240 s. A fixed step keeps the recorded trace independent of
+// refresh rate and lets a narrow complex survive a slow frame or a window resize.
+pub const HZ: u64 = 240
+pub const HISTORY: u64 = 1440
+pub const REST: u64 = HISTORY
+pub const CODA: u64 = 120
+pub const LAST_R: u64 = 48
+
+@derive(Copy)
+pub struct Sample {
+    cpu: f64 = 0.0
+    ram: f64 = 0.0
+    load: f64 = 0.0
+    threads: u64 = 0
+    rss: u64 = 0
+    cores: u64 = 1
+}
+
+@derive(Copy)
+pub struct Vitals {
+    bpm: f64 = 62.0
+    sys: f64 = 116.0
+    dia: f64 = 74.0
+    resp: f64 = 14.0
+    oxygen: f64 = 99.0
+}
+
+priv fn unit(x: f64) -> f64 { std.num.clamp(x, 0.0, 1.0) }
+
+priv fn map_vitals(s: Sample, process: bool) -> Vitals {
+    // Keep the process percentage unbounded in the readout. One busy core is
+    // strenuous, a sustained parallel workload can push the patient into alarm.
+    let effort = unit(s.cpu / (if process { 124.0 } else { 100.0 }))
+    let stress = unit((s.ram - 26.0) / 74.0)
+    let activity = if process { unit(s.threads.to_f64() / 32.0) } else { unit(s.load / s.cores.to_f64()) }
+    Vitals {
+        bpm: 60.0 + 136.0 * effort
+        sys: 106.0 + 82.0 * stress
+        dia: 67.0 + 46.0 * stress
+        resp: 12.0 + 13.0 * activity + 10.0 * effort
+        oxygen: 100.0 - 14.0 * effort * effort - 4.0 * stress * stress
+    }
+}
+
+priv fn ramp(t: f64, lo: f64, hi: f64) -> f64 {
+    motion.ease_at(.Smoothstep, unit((t - lo) / (hi - lo)).to_f32()).to_f64()
+}
+
+
+@derive(Copy)
+pub struct Point { ecg: f64 = 0.0, breath: f64 = 0.0 }
+
+pub struct Heart {
+    tick: u64 = 0
+    next_r: u64 = 100
+    prev_r: u64 = 0
+    interval: u64 = 232
+    beats: u64 = 0
+    breath_phase: f64 = 0.0
+    trace: [Point; 1440] = [Point {}; 1440]
+    sample: Sample
+    vitals: Vitals
+    process: bool
+    stop: u64 = 0
+}
+
+pub fn Heart.flat(h: Heart) -> bool { h.stop != 0 && h.tick >= h.stop }
+pub fn Heart.declared(h: Heart) -> bool { h.flat() && h.tick >= h.stop + 480 }
+pub fn Heart.critical(h: Heart) -> bool {
+    !h.flat() && h.vitals.bpm >= 177.0
+}
+pub fn Heart.status(h: Heart) -> str {
+    if h.flat() { "ASYSTOLE" } else if h.critical() { "CRITICAL" }
+    else if h.vitals.bpm >= 132.0 { "STRESSED" }
+    else if h.vitals.bpm >= 78.0 { "ACTIVE" } else { "IDLE" }
+}
+
+priv fn gauss(x: f64, mu: f64, width: f64) -> f64 {
+    let z = (x - mu) / width
+    if z < -5.0 || z > 5.0 { 0.0 } else { std.f64.exp(-0.5 * z * z) }
+}
+
+// Distances are seconds either side of an R peak. The PR and QT intervals
+// shorten much more under load than ventricular depolarization does.
+priv fn ecg(after: f64, before: f64, rr: f64, beat: f64, t: f64) -> f64 {
+    let stretch = 0.49 + 0.51 * unit((rr - 0.29) / 0.68)
+    let p = 0.117 * gauss(before, 0.177 * stretch, 0.031 * stretch)
+    let q = -0.181 * gauss(before, 0.051, 0.014)
+    let r = (1.0 + 0.038 * std.f64.sin(beat * 2.17)) * gauss(std.num.min(after, before), 0.0, 0.019)
+    let s = -0.326 * gauss(after, 0.052, 0.016)
+    let recovery = 0.265 * gauss(after, 0.264 * stretch, 0.059 * stretch)
+    p + q + r + s + recovery + 0.026 * std.f64.sin(t * 1.65) + 0.009 * std.f64.sin(t * 4.1)
+}
+
+priv fn terminal_beat(x: f64) -> f64 {
+    -0.25 * gauss(x, -0.066, 0.024) + 1.12 * gauss(x, 0.0, 0.028)
+        - 0.46 * gauss(x, 0.071, 0.032) + 0.12 * gauss(x, 0.172, 0.039)
+}
+
+pub fn Heart.advance(mut h: Heart) {
+    h.tick += 1
+    let t = (h.tick.to_f64() - REST.to_f64()) / 240.0
+    let idx = h.tick % HISTORY
+    if h.flat() {
+        h.vitals.bpm = 0.0
+        h.trace[idx] = Point {}
+        return
+    }
+    let v = map_vitals(h.sample, h.process)
+    let a = 0.009
+    h.vitals.bpm += a * (v.bpm + 1.3 * std.f64.sin(t * 1.8) - h.vitals.bpm)
+    h.vitals.sys += a * (v.sys - h.vitals.sys)
+    h.vitals.dia += a * (v.dia - h.vitals.dia)
+    h.vitals.resp += a * (v.resp - h.vitals.resp)
+    h.vitals.oxygen += a * (v.oxygen - h.vitals.oxygen)
+    h.breath_phase += h.vitals.resp * 6.283185307 / 14400.0
+    let phase = h.breath_phase
+    let breath = 0.78 * std.f64.sin(phase) - 0.17 * std.f64.sin(2.0 * phase + 0.45)
+    if h.stop != 0 {
+        let at = h.stop - CODA + LAST_R
+        if h.tick == at { h.beats += 1; h.prev_r = at }
+        let x = (h.tick.to_f64() - at.to_f64()) / 240.0
+        // If death interrupts a tall R wave, let its voltage resolve first.
+        let entry = h.trace[(h.stop - CODA - 1) % HISTORY].ecg
+        let residual = entry * (1.0 - ramp(x, -0.2, -0.125))
+        h.trace[idx] = Point { ecg: residual + terminal_beat(x), breath: breath * unit((0.3 - x) * 2.0) }
+        return
+    }
+    if h.tick >= h.next_r {
+        h.beats += 1
+        h.prev_r = h.tick
+        let jitter = if h.critical() { 0.244 } else { 0.025 }
+        let ratio = 1.0 + jitter * std.f64.sin(h.beats.to_f64() * 2.36)
+        h.interval = (14400.0 * ratio / h.vitals.bpm + 0.5).to_u64()
+        h.next_r += h.interval
+    }
+    let after = (h.tick - h.prev_r).to_f64() / 240.0
+    let before = (h.next_r - h.tick).to_f64() / 240.0
+    let n = if before < after { h.beats + 1 } else { h.beats }
+    h.trace[idx] = Point { ecg: ecg(after, before, h.interval.to_f64() / 240.0, n.to_f64(), t), breath }
+}
+
+@derive(Copy, Eq)
+pub enum Source { System, Process }
+
+pub fn Heart.new(s: Sample, source: Source) -> Heart {
+    let process = source != .System
+    let h = Heart { sample: s, process, vitals: map_vitals(s, process) }
+    while h.tick < REST { h.advance() }
+    h
+}
+
+test "a resting cycle has P Q R S T in order" {
+    assert ecg(0.8, 0.177, 1.0, 0.0, 0.0) > 0.1
+    assert ecg(0.949, 0.051, 1.0, 0.0, 0.0) < -0.12
+    assert ecg(0.0, 1.0, 1.0, 0.0, 0.0) > 0.97
+    assert ecg(0.052, 0.948, 1.0, 0.0, 0.0) < -0.26
+    assert ecg(0.264, 0.736, 1.0, 0.0, 0.0) > 0.24
+}
+
+test "load changes settle progressively and arrest is permanent" {
+    let h = Heart.new(Sample {}, .Process)
+    for pair in [(0.0f64, "IDLE"), (40.0, "ACTIVE"), (85.0, "STRESSED"), (130.0, "CRITICAL")] {
+        h.sample.cpu = pair.0
+        for _ in 0..3 * HZ { h.advance() }
+        assert h.status() == pair.1
+    }
+    let count = h.beats
+    h.stop = h.tick + CODA
+    while !h.flat() { h.advance() }
+    assert h.vitals.bpm == 0.0 && !h.declared()
+    for _ in 0..5 * HZ {
+        h.advance()
+        assert h.trace[h.tick % HISTORY].ecg == 0.0
+    }
+    assert h.declared() && h.beats == count + 1
+}

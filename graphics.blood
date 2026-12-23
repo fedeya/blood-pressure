@@ -1,0 +1,124 @@
+namespace pressure
+
+// Direct transmission works without temporary files, a subprocess or a daemon.
+// The bitmap is split on cell boundaries. Each tile keeps its own placement
+// between frames, and only changed tiles are compressed and sent.
+pub extern service Transport {
+    fn copy(@ptr mut dest: [u8], src: u64, bytes: u64) -> u64 = "memcpy"
+    fn compare(@ptr prev: [u8], src: u64, bytes: u64) -> i32 = "memcmp"
+    fn compress(@ptr mut dest: [u8], mut size: u64, @ptr src: [u8], bytes: u64, level: i32) -> i32 = "compress2"
+}
+
+priv const NX: u64 = 10
+priv const NY: u64 = 7
+priv const FIRST_IMAGE: u64 = 16982000
+
+pub struct Display {
+    canvas: Canvas = Canvas {}
+    cols: u64 = 0
+    rows: u64 = 0
+    left: u64 = 0
+    top: u64 = 0
+    prev: std.bytes.Bytes = std.bytes.Bytes.new()
+    zipped: std.bytes.Bytes = std.bytes.Bytes.new()
+    base64: std.bytes.Bytes = std.bytes.Bytes.new()
+    fresh: bool = true
+}
+
+priv fn wants_graphics() -> bool needs { std.sys.Env } {
+    if std.sys.Env.var("BLOOD_PRESSURE_GRAPHICS") is .Some(value) { return value == "1" }
+    if std.sys.Env.var("TMUX").is_some() || std.sys.Env.var("STY").is_some() ||
+        std.sys.Env.var("BLOOD_TERM_GLYPHS").is_some() { return false }
+    let program = std.sys.Env.var("TERM_PROGRAM") ?? ""
+    program.eq_ignore_ascii_case("ghostty") || (std.sys.Env.var("TERM") ?? "") == "xterm-kitty"
+}
+
+pub fn Display.reset(mut d: Display, ws: terminal.Winsize) needs { Quartz } {
+    Canvas.close(move d.canvas)
+    d.fresh = true
+    let across = ws.ws_col.to_u64()
+    let down = ws.ws_row.to_u64()
+    if across < 64 || down < 22 || across > 512 || down > 200 {
+        d.canvas = Canvas {}
+        return
+    }
+    // Allow a little stretch, then center the scope in extreme split panes.
+    let known = ws.ws_xpixel > 0 && ws.ws_ypixel > 0
+    let px = if known { ws.ws_xpixel.to_u64() } else { across }
+    let py = if known { ws.ws_ypixel.to_u64() } else { 2*down }
+    let cols = std.num.clamp(across*py*2/px, 64u64, across)
+    let rows = std.num.clamp(down*px*2/(py*3), 22u64, down)
+    d.left = (across - cols) / 2
+    d.top = (down - rows) / 2
+    d.cols = cols
+    d.rows = rows
+    // Preserve cell alignment even with fractional display scaling. Limit
+    // raster size on large Retina windows to bound traffic and working memory.
+    let width = std.num.max(1u64, 1500/cols) * cols
+    let height = std.num.max(1u64, 864/rows) * rows
+    d.canvas = Canvas.open(width, height)
+    d.prev.resize(width * height * 4, 0)
+    let cap = ((cols + NX-1)/NX * (width/cols)) * ((rows + NY-1)/NY * (height/rows)) * 4
+    d.zipped.resize(cap + cap/100 + 128, 0)
+    d.base64.resize(std.enc.base64_encoded_len(d.zipped.len(), .Standard), 0)
+}
+
+priv fn remove_images(mut out: std.bytes.Bytes) {
+    for i in FIRST_IMAGE..FIRST_IMAGE + NX*NY {
+        out.push_str("\x1b_Ga=d,d=I,i=$i,q=2;\x1b\\")
+    }
+}
+
+priv fn send_image(mut out: std.bytes.Bytes, encoded: [u8], id: u64, x: u64, y: u64, cols: u64, rows: u64, w: u64, h: u64) {
+    out.push_str("\x1b[${y+1};${x+1}H\x1b_Ga=T,f=32,o=z,q=2,C=1,i=$id,p=1,s=$w,v=$h,c=$cols,r=$rows,")
+    let pos = 0u64
+    while pos < encoded.len {
+        let end = std.num.min(pos+4096, encoded.len)
+        if pos != 0 { out.push_str("\x1b_Gq=2,") }
+        out.push_str(if end == encoded.len { "m=0;" } else { "m=1;" })
+        out.push_bytes(encoded[pos..end])
+        out.push_str("\x1b\\")
+        pos = end
+    }
+}
+
+pub fn Display.present(mut d: Display, mut out: std.bytes.Bytes) -> bool needs { Transport } {
+    let canvas = d.canvas
+    if canvas.ctx == 0 { return false }
+    let cw = canvas.w/d.cols
+    let ch = canvas.h/d.rows
+    let offset = 0u64
+    for tile in 0..NX*NY {
+        let i = tile % NX
+        let j = tile / NX
+        let x = i*d.cols/NX
+        let y = j*d.rows/NY
+        let cols = (i+1)*d.cols/NX - x
+        let rows = (j+1)*d.rows/NY - y
+        let w = cols * cw
+        let h = rows * ch
+        let stride = w*4
+        let base = canvas.pixels + (y*ch*canvas.w + x*cw)*4
+        let changed = d.fresh
+        for k in 0..h {
+            let at = offset + k*stride
+            let src = base + k*canvas.w*4
+            let line = d.prev.slice_mut(at, at+stride)
+            if changed || Transport.compare(line, src, stride) != 0 {
+                changed = true
+                let _ = Transport.copy(mut line, src, stride)
+            }
+        }
+        let next = offset + h*stride
+        if changed {
+            let size = d.zipped.len()
+            if Transport.compress(mut d.zipped.slice_mut(0, size), mut size, d.prev.view_of()[offset..next], h*stride, 1) != 0 { return false }
+            let len = d.base64.len()
+            let n = std.enc.base64_encode_into(d.zipped.view_of()[0..size], .Standard, mut d.base64.slice_mut(0, len))
+            send_image(mut out, d.base64.view_of()[0..n], FIRST_IMAGE+tile, x+d.left, y+d.top, cols, rows, w, h)
+        }
+        offset = next
+    }
+    d.fresh = false
+    true
+}

@@ -1,0 +1,119 @@
+namespace pressure
+
+pub const GREEN: u32 = 0x48ff92
+pub const CYAN: u32 = 0x53e4fa
+pub const GOLD: u32 = 0xffce66
+pub const ORANGE: u32 = 0xff995b
+pub const RED: u32 = 0xff4758
+pub const PAPER: u32 = 0xc8dadd
+pub const MUTED: u32 = 0x78959b
+pub const DARK: u32 = 0x050a0c
+pub const GRID: u32 = 0x172b2c
+
+priv fn ink(fg: u32) -> terminal.Style {
+    terminal.style_fg_bg(terminal.hex_color(fg), terminal.hex_color(DARK))
+}
+
+priv fn phosphor(age: u64, duration: u64, resp: bool, urgent: bool) -> u32 {
+    if age < 10 { return if urgent { 0xffe3e7 } else if resp { 0xd7ffff } else { 0xd8ffe4 } }
+    let reds = [0xff7886u32, RED, 0xf03f51, 0xe13a4d, 0xd53647, 0xc73142, 0xb83140, 0xac2c39, 0xa12a35, 0x86222e]
+    let greens = [0x72ffaeu32, GREEN, 0x3af68a, 0x34e981, 0x31dc7b, 0x2cd174, 0x2ac36f, 0x28b669, 0x25a260, 0x207e50]
+    let blues = [0x88f5ffu32, CYAN, 0x49daef, 0x41cfe6, 0x38c3db, 0x34b9cf, 0x2cafc6, 0x2aa4b9, 0x2492a6, 0x207989]
+    let band = std.num.min(9u64, age * 10 / duration)
+    if urgent { reds[band] } else if resp { blues[band] } else { greens[band] }
+}
+
+priv fn ordinate(p: Point, resp: bool, height: u64) -> u64 {
+    let level = if resp { 0.51 - 0.49 * p.breath } else { 0.690 - 0.586 * p.ecg }
+    (unit(level) * (height - 1).to_f64() + 0.5).to_u64()
+}
+
+@derive(Copy)
+priv struct Stroke { top: u64, bottom: u64 }
+
+// Fold every source sample in a dot column into its extent. Adjacent columns
+// meet halfway. This preserves R peaks even on an 80-column terminal.
+priv fn stroke(h: Heart, age: u64, span: u64, height: u64, resp: bool) -> Stroke {
+    let at = h.tick + HISTORY - age
+    let first = ordinate(h.trace[at % HISTORY], resp, height)
+    let lo = first
+    let hi = first
+    for j in 1..span {
+        let y = ordinate(h.trace[(at - j) % HISTORY], resp, height)
+        lo = std.num.min(lo, y)
+        hi = std.num.max(hi, y)
+    }
+    let end = ordinate(h.trace[(at - span + 1) % HISTORY], resp, height)
+    let prev = ordinate(h.trace[(at - span) % HISTORY], resp, height)
+    let join = (prev + end) / 2
+    lo = std.num.min(lo, join)
+    hi = std.num.max(hi, join)
+    if age > 0 {
+        let next = ordinate(h.trace[(at + 1) % HISTORY], resp, height)
+        lo = std.num.min(lo, (first + next) / 2)
+        hi = std.num.max(hi, (first + next) / 2)
+    }
+    if age == 0 {
+        lo = if lo > 1 { lo - 2 } else { 0 }
+        hi = std.num.min(height - 1, hi + 2)
+    }
+    Stroke { top: lo, bottom: hi }
+}
+
+// Anchor each bin to absolute time rather than rounding its distance from
+// a moving head. Completed complexes must stay perfectly still as it moves.
+priv fn bin(tick: u64, i: u64, n: u64, duration: u64) -> (u64, u64) {
+    let start = (i * duration + n - 1) / n
+    let end = std.num.max(start, ((i + 1) * duration + n - 1) / n - 1)
+    let phase = tick % duration
+    let now = if start > phase { phase + duration } else { phase }
+    let last = std.num.min(now, end)
+    (now - last, last - start + 1)
+}
+
+priv fn dots(s: Stroke, row: u64) -> u8 {
+    let bits = 0u8
+    for j in 0..4u64 {
+        let y = row * 4 + j
+        if y >= s.top && y <= s.bottom { bits |= 1u8 << (2 * j).to_u8() }
+    }
+    bits
+}
+
+priv fn trace(mut g: terminal.Grid, h: Heart, x: u64, y: u64, width: u64, rows: u64, resp: bool, octants: bool) {
+    let n = width * 2
+    let duration = std.num.clamp(width * 9, 576u64, 1152u64)
+    let clock = h.tick
+    let head = (clock % duration) * n / duration
+    let height = rows * 4
+    let gap = std.num.max(4u64, n / 18)
+    let urgent = !resp && (h.critical() || h.flat())
+    for col in 0..width {
+        let d = (head + n - col * 2) % n
+        let (a, sa) = bin(clock, col * 2, n, duration)
+        let (b, sb) = bin(clock, col * 2 + 1, n, duration)
+        let left = stroke(h, a, sa, height, resp)
+        let right = stroke(h, b, sb, height, resp)
+        if d > n - gap { left.top = height; left.bottom = 0 }
+        if d == 0 || d > n - gap + 1 { right.top = height; right.bottom = 0 }
+        let age = std.num.min(a, b)
+        // Drain the old phosphor quickly on arrest, keeping the line at the
+        // same isoelectric level as the last complex.
+        if h.flat() && (h.tick - h.stop) * duration >= (duration - std.num.min(duration, age)) * 180 {
+            let baseline = ordinate(Point {}, resp, height)
+            terminal.put_char(mut g, x + col, y + baseline / 4, std.text.Char(0x2501), ink(phosphor(age, duration, resp, urgent)))
+            continue
+        }
+        let top = std.num.min(left.top, right.top) / 4
+        let bottom = std.num.max(left.bottom, right.bottom) / 4
+        if top > bottom { continue }
+        let pen = ink(phosphor(age, duration, resp, urgent))
+        for row in top..=bottom {
+            let mask = dots(left, row) | (dots(right, row) << 1)
+            if mask != 0 {
+                let ch = if octants { terminal.octant_char(mask) } else { terminal.braille_char(mask) }
+                terminal.put_char(mut g, x + col, y + row, std.text.Char(ch), pen)
+            }
+        }
+    }
+}
